@@ -7,8 +7,10 @@ Owns the model-switch policy for socket-activated llama.cpp backends:
   * serialized cold loads: one `systemctl --user start` at a time, so two
     simultaneous requests for different exclusive models cannot ping-pong
     the Conflicts= pair (the 2026-12-24 incident class);
-  * idle reaping for router-tracked models (matches systemd-socket-proxyd's
-    --exit-idle-time behavior for models the router loaded itself);
+  * idle reaping ONLY for backends the router itself started (bugfix handoff
+    fix 1): externally socket-activated backends are never reaped; established
+    sessions on a backend internal port count as activity (fix 2), and a
+    freshly loaded backend is protected for fresh_load_protection_s (fix 3);
   * VRAM attribution via nvidia-smi compute-apps mapped to service MainPID.
 
 The `runner` callable (argv -> (rc, stdout)) is injectable for tests; the
@@ -39,12 +41,27 @@ class LoadError(RuntimeError):
 
 
 class Slot:
-    __slots__ = ("start_task", "last_request_ts", "inflight")
+    __slots__ = (
+        "start_task",
+        "last_request_ts",
+        "inflight",
+        "router_started",
+        "loaded_ts",
+        "external_sessions",
+    )
 
     def __init__(self) -> None:
         self.start_task: asyncio.Task | None = None
         self.last_request_ts: float | None = None
         self.inflight = 0
+        # fix 1 (bugfix handoff): attribution. Set when the ROUTER issued
+        # systemctl start for this backend; cleared when a stopped state is
+        # observed or on unload. The reaper only touches backends it owns.
+        self.router_started = False
+        # fix 3: when the backend last finished loading (fresh-load window).
+        self.loaded_ts: float | None = None
+        # fix 2/5: established TCP sessions on the internal port, last seen.
+        self.external_sessions = 0
 
 
 async def default_runner(argv: list[str]) -> tuple[int, str]:
@@ -72,6 +89,9 @@ class BackendManager:
         self._state_cache: dict[str, tuple[float, dict]] = {}
         self._smi_cache: tuple[float, dict[int, int]] = (0.0, {})
         self._reaper: asyncio.Task | None = None
+        # fix 5 (bugfix handoff): reaper visibility, surfaced via GET /status.
+        self.reaper_last_tick: float | None = None
+        self.reaper_last_action: dict | None = None
 
     # ---- systemd state ----------------------------------------------------
 
@@ -103,8 +123,18 @@ class BackendManager:
 
     async def state(self, b: BackendCfg) -> str:
         st = await self.raw_state(b)
+        slot = self.slots[b.id]
+        # Attribution / fresh-load tracking (bugfix handoff fixes 1+3).
+        # Observing "stopped" ends the router ownership (Conflicts= eviction
+        # or a manual stop included); the first observation of "loaded"
+        # stamps the start of the fresh-load protection window.
+        if st == "stopped":
+            slot.router_started = False
+            slot.loaded_ts = None
+        elif st == "loaded" and slot.loaded_ts is None:
+            slot.loaded_ts = time.time()
         if st == "loaded":
-            lr = self.slots[b.id].last_request_ts
+            lr = slot.last_request_ts
             if lr is not None and time.time() - lr > self.cfg.idle_soft_s:
                 return "idle"
         return st
@@ -142,13 +172,29 @@ class BackendManager:
         slot = self.slots[b.id]
         if slot.start_task is not None and not slot.start_task.done():
             return slot.start_task
+        # fix 1 (bugfix handoff): claim ownership SYNCHRONOUSLY at spawn time.
+        # The start task can be descheduled long after ensure_loaded() has
+        # observed "loaded" (the service flips active before the task resumes),
+        # so deferring the flag into the task left a window where a loaded,
+        # router-started backend was unattributed. _load() relinquishes the
+        # claim below when the router turns out not to own the start.
+        slot.router_started = True
 
         async def _load() -> int:
             async with self._switch_lock:
                 st = await self.raw_state(b)
                 if st != "stopped":
+                    self.slots[b.id].router_started = False  # not our start
                     return 0  # a socket activation or an earlier request got there first
-                return await self._run(["systemctl", "--user", "start", b.service])
+                # _run returns (rc, stdout) — bind BOTH. Comparing the tuple
+                # against 0 was never true (original code: attribution flag
+                # never set) and always "!=" (interim patch: flag cleared on
+                # every success); it also made ensure_loaded's task.result()
+                # check raise LoadError on a successful start.
+                rc, _out = await self._run(["systemctl", "--user", "start", b.service])
+                if rc != 0:
+                    self.slots[b.id].router_started = False  # start failed; own nothing
+                return rc
 
         slot.start_task = asyncio.create_task(_load())
         self._tasks.add(slot.start_task)
@@ -186,7 +232,49 @@ class BackendManager:
         self._state_cache.pop(b.service, None)
         slot = self.slots[b.id]
         slot.start_task = None
+        slot.router_started = False  # fix 1: ownership ends with the stop
+        slot.loaded_ts = None
         return await self.state(b)
+
+    # ---- external traffic + cancellation-safe close -------------------------
+
+    async def count_internal_sessions(self, b: BackendCfg) -> int:
+        """Established TCP sessions whose local port is this backend internal
+        port (bugfix handoff fix 2).
+
+        Captures socket-proxyd-forwarded traffic (clients hitting the external
+        port directly) and the router own passthrough connections alike, so
+        the idle view matches reality. A stopped backend has no listener and
+        therefore counts zero.
+        """
+        # -H suppresses the header row. Without it the header
+        # ("Recv-Q Send-Q Local Address:Port Peer Address:Port") survived the
+        # startswith("State") filter and counted as one phantom session forever,
+        # pinning last_request_ts and disabling idle unload entirely.
+        _rc, out = await self._run(
+            ["ss", "-Htn", "state", "established", "sport = :" + str(b.internal_port)]
+        )
+        rows = [ln for ln in out.splitlines() if ln.strip()]
+        return len(rows)
+
+    def schedule_close(self, resp) -> None:
+        """Close an httpx response outside the current task cancellation
+        scope (bugfix handoff fix 4).
+
+        When a client disconnects mid-stream, Starlette cancels the response
+        task; an inline await of resp.aclose() would be cancelled too and the
+        socket would linger in CLOSE_WAIT. Run the close as an independent,
+        strongly-referenced task instead.
+        """
+        async def _close() -> None:
+            try:
+                await resp.aclose()
+            except Exception:
+                pass
+
+        t = asyncio.create_task(_close())
+        self._tasks.add(t)
+        t.add_done_callback(self._tasks.discard)
 
     # ---- VRAM ---------------------------------------------------------------
 
@@ -220,6 +308,7 @@ class BackendManager:
                 "state": st,
                 "vram_mb": vmap.get(pid) if pid else None,
                 "last_request_ts": self.slots[b.id].last_request_ts,
+                "external_sessions": self.slots[b.id].external_sessions,
                 "pid": pid,
                 "port": b.external_port,
                 "internal_port": b.internal_port,
@@ -235,17 +324,56 @@ class BackendManager:
         if self._reaper is None or self._reaper.done():
             self._reaper = asyncio.create_task(self._reap_loop())
 
+    def _note_reap(self, b: BackendCfg, action: str, reason: str) -> None:
+        """fix 5 (bugfix handoff): make every reap decision visible via GET /status."""
+        self.reaper_last_action = {
+            "model": b.id,
+            "action": action,
+            "reason": reason,
+            "ts": time.time(),
+        }
+
     async def reap_once(self) -> list[str]:
-        """Stop router-tracked models idle beyond idle_timeout_s. Returns stopped ids."""
+        """Stop backends idle beyond idle_timeout_s, but ONLY ones the router
+        itself started (fix 1), refreshing the activity stamp from established
+        internal-port sessions first (fix 2), and skipping anything that
+        finished loading within fresh_load_protection_s (fix 3).
+
+        Returns stopped ids.
+        """
         stopped: list[str] = []
         now = time.time()
+        self.reaper_last_tick = now
         for b in self.cfg.backends:
             slot = self.slots[b.id]
+            n = await self.count_internal_sessions(b)
+            slot.external_sessions = n
+            if n > 0:
+                slot.last_request_ts = now  # fix 2: external traffic is activity
             st = await self.state(b)
-            if st in ("loaded", "idle") and slot.last_request_ts is not None:
-                if now - slot.last_request_ts > self.cfg.idle_timeout_s:
-                    await self.unload(b)
-                    stopped.append(b.id)
+            if st not in ("loaded", "idle"):
+                continue
+            lr = slot.last_request_ts
+            overdue = lr is not None and now - lr > self.cfg.idle_timeout_s
+            if not slot.router_started:
+                if overdue:
+                    # Would have been stopped under the old policy; now protected.
+                    self._note_reap(b, "protect", "not router-started (external activation)")
+                continue
+            if (
+                slot.loaded_ts is not None
+                and now - slot.loaded_ts < self.cfg.fresh_load_protection_s
+            ):
+                self._note_reap(b, "protect", "fresh-load window")
+                continue
+            if overdue:
+                await self.unload(b)
+                stopped.append(b.id)
+                self._note_reap(
+                    b,
+                    "stop",
+                    "idle " + str(int(now - lr)) + "s > " + str(int(self.cfg.idle_timeout_s)) + "s",
+                )
         return stopped
 
     async def _reap_loop(self) -> None:
