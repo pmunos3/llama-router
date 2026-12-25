@@ -1,0 +1,25 @@
+[project]
+name = "llama-router"
+dynamic = ["version"]
+description = "Model-swap policy router for llama.cpp backends: OpenAI-compatible proxy, idle reaper, admin API"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.168",
+    "uvicorn>=0.58",
+    "httpx>=0.29",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.2",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "router/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["router"]
