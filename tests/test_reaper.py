@@ -50,6 +50,10 @@ class FakeSystem:
         self.commands: list[list[str]] = []
         self.mgr: BackendManager | None = None
         self._next_pid = 1000
+        # swap-policy tables (test_swap.py): Conflicts=/BindsTo= unit deps
+        self.conflicts: dict[str, str] = {}
+        self.binds: dict[str, str] = {}
+        self.reset_failed: list[str] = []
 
     def _invalidate(self) -> None:
         if self.mgr is not None:
@@ -60,11 +64,25 @@ class FakeSystem:
         head = argv[:3]
         if head == ["systemctl", "--user", "show"]:
             svc = argv[3]
-            rows = [
-                "ActiveState=" + self.services.get(svc, "inactive"),
-                "SubState=",
-                "MainPID=" + str(self.pids.get(svc, 0)),
-            ]
+            props: dict[str, bool] = {}
+            i = 4
+            while i < len(argv):
+                if argv[i] == "-p" and i + 1 < len(argv):
+                    props[argv[i + 1]] = True
+                    i += 2
+                else:
+                    i += 1
+            rows: list[str] = []
+            if not props or "ActiveState" in props:
+                rows.append("ActiveState=" + self.services.get(svc, "inactive"))
+            if not props or "SubState" in props:
+                rows.append("SubState=")
+            if not props or "MainPID" in props:
+                rows.append("MainPID=" + str(self.pids.get(svc, 0)))
+            if "Conflicts" in props:
+                rows.append("Conflicts=" + self.conflicts.get(svc, ""))
+            if "BindsTo" in props:
+                rows.append("BindsTo=" + self.binds.get(svc, ""))
             return 0, "\n".join(rows)
         if head == ["systemctl", "--user", "start"]:
             svc = argv[3]
@@ -74,8 +92,16 @@ class FakeSystem:
             self._invalidate()
             return 0, ""
         if head == ["systemctl", "--user", "stop"]:
-            self.services[argv[3]] = "inactive"
-            self.pids.pop(argv[3], None)
+            for svc in argv[3:]:
+                self.services[svc] = "inactive"
+                self.pids.pop(svc, None)
+            self._invalidate()
+            return 0, ""
+        if head == ["systemctl", "--user", "reset-failed"]:
+            svc = argv[3]
+            self.reset_failed.append(svc)
+            self.services[svc] = "inactive"
+            self.pids.pop(svc, None)
             self._invalidate()
             return 0, ""
         if argv[0] == "ss":

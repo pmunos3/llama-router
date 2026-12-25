@@ -36,6 +36,32 @@ Reaper policy, per backend:
 5. `GET /status` exposes reaper telemetry (`reaper_last_tick`,
    `reaper_last_action`, per-model `external_sessions`).
 
+Cold-load swap policy (router-first, `cold_swap = true` by default):
+
+1. Rivals come from the unit files' `Conflicts=` — systemd is the source
+   of truth, queried and cached, so the policy cannot drift from the units.
+2. A cold load of X gracefully evicts loaded `Conflicts=` rivals under the
+   switch lock BEFORE `systemctl start X`: router-inflight requests on a
+   rival get a bounded drain window (`evict_drain_s`, then a forced evict
+   is recorded), and the rival's proxy + service are stopped together
+   (bounded by `evict_stop_s`). Deliberate stop-then-start replaces the
+   Conflicts= race that ping-ponged mid-load victims on 2026-12-25.
+3. Stopping the proxy partner matters: it holds the external listener;
+   stopping only the backend orphans it (dead-port forwarding until its
+   idle exit). With both stopped, the socket unit's self-heal chain stays
+   intact — the next external connection re-activates proxy → backend.
+4. A failed target unit is `reset-failed` before start — the documented
+   recovery path for conflict victims. (A plain start does re-run failed
+   units — verified 2026-12-25 with a fail-then-succeed dummy — but
+   clearing the stale state first is exact and avoids start-limit
+   interactions.)
+5. Every swap is visible: `GET /status` carries `last_swap`
+   (`{model, evicted: [{model, forced}], ts}`).
+
+Direct external traffic on a rival is cut on eviction (its socket chain
+self-heals on the next connection); router-routed demand for both models
+serializes deterministically through the lock instead of ping-ponging.
+
 ## API
 
 | Route | Method | Notes |
@@ -62,6 +88,9 @@ idle_soft_s = 1500
 load_timeout_s = 300
 reaper_interval_s = 30
 fresh_load_protection_s = 60
+cold_swap = true           # router-first cold-load eviction (default)
+evict_drain_s = 30         # bounded drain wait for a rival's in-flight router requests
+evict_stop_s = 30          # bounded wait for a rival's stop job to settle
 
 [[backend]]
 id = "example-model"

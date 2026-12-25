@@ -32,6 +32,10 @@ class RouterCfg:
     nvidia_smi_cache_s: float = 4.0
     reaper_interval_s: float = 30.0
     fresh_load_protection_s: float = 60.0
+    # router-first cold-load swap policy (manager._evict_rivals)
+    cold_swap: bool = True
+    evict_drain_s: float = 30.0
+    evict_stop_s: float = 30.0
     default_model: str = ""
     backends: tuple[BackendCfg, ...] = ()
 
@@ -81,6 +85,9 @@ def load_config(path: str | Path) -> RouterCfg:
         nvidia_smi_cache_s=float(r.get("nvidia_smi_cache_s", 4.0)),
         reaper_interval_s=float(r.get("reaper_interval_s", 30.0)),
         fresh_load_protection_s=float(r.get("fresh_load_protection_s", 60.0)),
+        cold_swap=bool(r.get("cold_swap", True)),
+        evict_drain_s=float(r.get("evict_drain_s", 30.0)),
+        evict_stop_s=float(r.get("evict_stop_s", 30.0)),
         default_model=str(r.get("default_model", "")),
         backends=tuple(backends),
     )

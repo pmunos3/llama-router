@@ -3,7 +3,7 @@
 Contract (see docs/architecture.md):
   POST /v1/chat/completions | /v1/completions | /v1/embeddings   passthrough (model field routed)
   GET  /v1/models                                                  merged catalog (never activates a backend)
-  GET  /status                                                     per-model {state, vram_mb, last_request_ts, pid, port} + reaper visibility
+  GET  /status                                                     per-model {state, vram_mb, last_request_ts, pid, port} + reaper/swap visibility
   POST /admin/preload?model=<id>                                   force-load (may block for the cold load)
   POST /admin/unload?model=<id>                                    stop the backend service
   GET  /healthz                                                    liveness
@@ -118,6 +118,8 @@ def create_app(
                 # fix 5 (bugfix handoff): this failure mode must not be silent.
                 "reaper_last_tick": mgr.reaper_last_tick,
                 "reaper_last_action": mgr.reaper_last_action,
+                # router-first swap policy: last cold-load eviction, if any.
+                "last_swap": mgr.last_swap,
             },
             "models": snap,
         }

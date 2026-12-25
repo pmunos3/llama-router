@@ -4,9 +4,10 @@ Owns the model-switch policy for socket-activated llama.cpp backends:
   * state derived from systemd only (activating=loading, active=loaded/idle) —
     a stopped backend's HTTP port is NEVER probed, because a direct request
     would trigger socket activation and defeat the host's idle unload;
-  * serialized cold loads: one `systemctl --user start` at a time, so two
-    simultaneous requests for different exclusive models cannot ping-pong
-    the Conflicts= pair (the 2026-12-24 incident class);
+  # router-first cold-load swap: under that same lock, Conflicts= rivals
+  # are gracefully evicted (bounded in-flight drain, proxy+service stop)
+  # before the start, and a failed target is reset-failed first — the
+  # 2026-12-25 mid-load TERM victim class cannot recur through the router;
   * idle reaping ONLY for backends the router itself started (bugfix handoff
     fix 1): externally socket-activated backends are never reaped; established
     sessions on a backend internal port count as activity (fix 2), and a
@@ -92,6 +93,13 @@ class BackendManager:
         # fix 5 (bugfix handoff): reaper visibility, surfaced via GET /status.
         self.reaper_last_tick: float | None = None
         self.reaper_last_action: dict | None = None
+        # router-first swap policy: last cold-load eviction, via GET /status.
+        self.last_swap: dict | None = None
+        # unit dependency cache: service -> (monotonic ts, Conflicts= units,
+        # BindsTo= .service partner). Unit files change only via admin edit +
+        # daemon-reload, so a 60 s TTL is safe.
+        self._deps_cache: dict[str, tuple[float, set[str], str | None]] = {}
+        self._deps_ttl_s = 60.0
 
     # ---- systemd state ----------------------------------------------------
 
@@ -154,6 +162,91 @@ class BackendManager:
         if s is not None:
             s.last_request_ts = time.time()
 
+    # ---- router-first cold-load swap -----------------------------------------
+
+    async def _unit_deps(self, service: str) -> tuple[set[str], str | None]:
+        """(Conflicts= units, BindsTo= .service partner), cached for _deps_ttl_s.
+
+        systemd is the source of truth for the swap topology, so the policy
+        cannot drift from the unit files (no duplicated config).
+        """
+        now = time.monotonic()
+        hit = self._deps_cache.get(service)
+        if hit and now - hit[0] < self._deps_ttl_s:
+            return hit[1], hit[2]
+        _rc, out = await self._run(
+            ["systemctl", "--user", "show", service, "-p", "Conflicts", "-p", "BindsTo"]
+        )
+        conflicts: set[str] = set()
+        binds: str | None = None
+        for line in out.splitlines():
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            if k == "Conflicts":
+                conflicts.update(v.split())
+            elif k == "BindsTo":
+                for tok in v.split():
+                    if tok.endswith(".service"):
+                        binds = tok
+                        break
+        self._deps_cache[service] = (now, conflicts, binds)
+        return conflicts, binds
+
+    async def conflicts_rivals(self, b: BackendCfg) -> list[BackendCfg]:
+        """Backends whose unit lists b.service in Conflicts= (either direction;
+        the host units declare it symmetrically, but a one-sided declaration
+        still counts as a rivalry)."""
+        mine, _ = await self._unit_deps(b.service)
+        rivals: list[BackendCfg] = []
+        for r in self.cfg.backends:
+            if r.id == b.id:
+                continue
+            theirs, _ = await self._unit_deps(r.service)
+            if b.service in theirs or r.service in mine:
+                rivals.append(r)
+        return rivals
+
+    async def _stop_unit_tree(self, b: BackendCfg) -> None:
+        """Stop a backend together with its socket-proxyd partner, if any.
+
+        The proxy holds the external listener; stopping only the backend
+        orphans it (dead-port forwarding until its idle exit). With both
+        stopped, the socket unit stays listening and the next external
+        connection re-activates the chain (socket -> proxy -> Requires= ->
+        backend cold load), so eviction and unload are self-healing.
+        """
+        _conf, binds = await self._unit_deps(b.service)
+        units = ([binds] if binds else []) + [b.service]
+        await self._run(["systemctl", "--user", "stop", *units])
+
+    async def _evict_rivals(self, b: BackendCfg) -> list[dict]:
+        """Gracefully stop Conflicts= rivals BEFORE b is started (the caller
+        holds the switch lock). Router-inflight requests on a rival get a
+        bounded drain window (evict_drain_s); past it the evict is forced and
+        recorded. Direct external traffic is cut — its socket chain self-heals
+        on the next connection. Returns [{model, forced}] for last_swap."""
+        evicted: list[dict] = []
+        for r in await self.conflicts_rivals(b):
+            st = await self.raw_state(r)
+            if st == "stopped":
+                continue  # stopped or failed: holds no VRAM, nothing to evict
+            slot = self.slots[r.id]
+            deadline = time.monotonic() + self.cfg.evict_drain_s
+            while slot.inflight > 0 and time.monotonic() < deadline:
+                await asyncio.sleep(self._poll_s)
+            forced = slot.inflight > 0
+            await self._stop_unit_tree(r)
+            self._state_cache.pop(r.service, None)
+            settle = time.monotonic() + self.cfg.evict_stop_s
+            while time.monotonic() < settle:
+                if await self.raw_state(r) == "stopped":
+                    break
+                await asyncio.sleep(self._poll_s)
+            evicted.append({"model": r.id, "forced": forced})
+        return evicted
+
     # ---- load / unload ------------------------------------------------------
 
     async def _journal_tail(self, b: BackendCfg, n: int = 8) -> str:
@@ -186,6 +279,24 @@ class BackendManager:
                 if st != "stopped":
                     self.slots[b.id].router_started = False  # not our start
                     return 0  # a socket activation or an earlier request got there first
+                evicted: list[dict] = []
+                if self.cfg.cold_swap:
+                    # router-first swap: evict Conflicts= rivals BEFORE the
+                    # start, under this same lock — deliberate stop-then-start
+                    # replaces the Conflicts= race (the 2026-12-25 ping-pong
+                    # class, where a mid-load victim was TERM'd and left in
+                    # failed state for hours).
+                    evicted = await self._evict_rivals(b)
+                # Failed units: reset-failed first — the documented recovery
+                # path (unit drop-in contract + host practice). A plain start
+                # does re-run a failed unit (verified 2026-12-25 with a
+                # fail-then-succeed dummy), but the stale failed state can
+                # mask results and interact with start limits; clearing it
+                # is cheap and exact.
+                d = await self._show(b.service)
+                if d.get("ActiveState") == "failed":
+                    await self._run(["systemctl", "--user", "reset-failed", b.service])
+                    self._state_cache.pop(b.service, None)
                 # _run returns (rc, stdout) — bind BOTH. Comparing the tuple
                 # against 0 was never true (original code: attribution flag
                 # never set) and always "!=" (interim patch: flag cleared on
@@ -194,6 +305,8 @@ class BackendManager:
                 rc, _out = await self._run(["systemctl", "--user", "start", b.service])
                 if rc != 0:
                     self.slots[b.id].router_started = False  # start failed; own nothing
+                if evicted:
+                    self.last_swap = {"model": b.id, "evicted": evicted, "ts": time.time()}
                 return rc
 
         slot.start_task = asyncio.create_task(_load())
@@ -228,7 +341,9 @@ class BackendManager:
         raise LoadError(f"{b.id}: load timed out after {timeout:.0f}s", await self._journal_tail(b))
 
     async def unload(self, b: BackendCfg) -> str:
-        await self._run(["systemctl", "--user", "stop", b.service])
+        # proxy + backend together: leave no orphaned forwarder behind
+        # (see _stop_unit_tree for why the backend alone is not enough).
+        await self._stop_unit_tree(b)
         self._state_cache.pop(b.service, None)
         slot = self.slots[b.id]
         slot.start_task = None
