@@ -3,7 +3,7 @@
 Contract (see docs/architecture.md):
   POST /v1/chat/completions | /v1/completions | /v1/embeddings   passthrough (model field routed)
   GET  /v1/models                                                  merged catalog (never activates a backend)
-  GET  /status                                                     per-model {state, vram_mb, last_request_ts, pid, port}
+  GET  /status                                                     per-model {state, vram_mb, last_request_ts, pid, port} + reaper visibility
   POST /admin/preload?model=<id>                                   force-load (may block for the cold load)
   POST /admin/unload?model=<id>                                    stop the backend service
   GET  /healthz                                                    liveness
@@ -115,6 +115,9 @@ def create_app(
                 "version": __version__,
                 "uptime_s": round(time.time() - mgr.started_ts, 1),
                 "idle_timeout_s": cfg.idle_timeout_s,
+                # fix 5 (bugfix handoff): this failure mode must not be silent.
+                "reaper_last_tick": mgr.reaper_last_tick,
+                "reaper_last_action": mgr.reaper_last_action,
             },
             "models": snap,
         }
@@ -224,8 +227,11 @@ def create_app(
                         async for chunk in r.aiter_bytes():
                             yield chunk
                     finally:
-                        await r.aclose()
                         slot.inflight -= 1
+                        # fix 4 (bugfix handoff): close outside this task
+                        # cancellation scope so a mid-stream client disconnect
+                        # cannot leak CLOSE_WAIT sockets on the backend port.
+                        mgr.schedule_close(r)
 
                 return StreamingResponse(
                     gen(),
