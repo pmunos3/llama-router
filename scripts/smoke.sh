@@ -10,13 +10,13 @@
 set -uo pipefail
 
 BASE="http://100.79.76.68:11450"
-if [ -n "$LLAMA_ROUTER_URL" ]; then BASE="$LLAMA_ROUTER_URL"; fi
+if [ -n "${LLAMA_ROUTER_URL:-}" ]; then BASE="$LLAMA_ROUTER_URL"; fi
 MODEL="qwen4-35b-abliterated"
-if [ -n "$SMOKE_MODEL" ]; then MODEL="$SMOKE_MODEL"; fi
+if [ -n "${SMOKE_MODEL:-}" ]; then MODEL="$SMOKE_MODEL"; fi
 SVC="llama-server-qwen4-35b.service"
-if [ -n "$SMOKE_SVC" ]; then SVC="$SMOKE_SVC"; fi
+if [ -n "${SMOKE_SVC:-}" ]; then SVC="$SMOKE_SVC"; fi
 INT_PORT=11443
-if [ -n "$SMOKE_INT_PORT" ]; then INT_PORT="$SMOKE_INT_PORT"; fi
+if [ -n "${SMOKE_INT_PORT:-}" ]; then INT_PORT="$SMOKE_INT_PORT"; fi
 WATCH_S=90
 
 fail() { echo "FAIL: $1"; exit 1; }
