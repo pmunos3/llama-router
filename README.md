@@ -62,6 +62,11 @@ Direct external traffic on a rival is cut on eviction (its socket chain
 self-heals on the next connection); router-routed demand for both models
 serializes deterministically through the lock instead of ping-ponging.
 
+Convention: route multi-model demand through `:11450`. Direct external
+triggers bypass the swap policy — fine for a single model, but two
+rivals triggered simultaneously still race at the systemd level
+(`Conflicts=` resolves it, potentially TERM'ing a mid-load victim).
+
 ## API
 
 | Route | Method | Notes |
