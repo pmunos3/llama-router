@@ -136,3 +136,19 @@ systemd **user** units (linger enabled):
 
 After changes: `systemctl --user restart llama-router`, then re-run the
 smoke test.
+
+## Relationship to inference-atlas
+
+llama-router is a standalone service; it has no code dependency on
+[inference-atlas](https://github.com/pmunos3/inference-atlas), a hardware +
+inference visualization dashboard. Atlas optionally consumes the router's
+HTTP contract (`GET /status`, `POST /admin/preload|unload`) when its
+`[llama_router]` config section points at a running router; with the
+section unset, atlas probes llama.cpp backends directly and falls back
+gracefully if the router is unreachable. The two repositories version,
+build, and release independently — the coupling is the runtime contract
+only, never a package or build dependency in either direction.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

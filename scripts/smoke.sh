@@ -7,10 +7,11 @@
 # the llama.cpp ports. Exit 0 = PASS.
 #
 # Env overrides: LLAMA_ROUTER_URL, SMOKE_MODEL, SMOKE_SVC, SMOKE_INT_PORT.
+# LLAMA_ROUTER_URL is required when the router binds a non-loopback address
+# (e.g. a tailnet IP); the default assumes a loopback bind.
 set -uo pipefail
 
-BASE="http://100.79.76.68:11450"
-if [ -n "${LLAMA_ROUTER_URL:-}" ]; then BASE="$LLAMA_ROUTER_URL"; fi
+BASE="${LLAMA_ROUTER_URL:-http://127.0.0.1:11450}"
 MODEL="qwen4-35b-abliterated"
 if [ -n "${SMOKE_MODEL:-}" ]; then MODEL="$SMOKE_MODEL"; fi
 SVC="llama-server-qwen4-35b.service"
