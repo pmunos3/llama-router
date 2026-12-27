@@ -3,7 +3,7 @@
 Contract (see docs/architecture.md):
   POST /v1/chat/completions | /v1/completions | /v1/embeddings   passthrough (model field routed)
   GET  /v1/models                                                  merged catalog (never activates a backend)
-  GET  /status                                                     per-model {state, vram_mb, last_request_ts, pid, port} + reaper/swap visibility
+  GET  /status                                                     per-model {state, vram_mb, last_request_ts, tokens_sec, last_tokens_ts, tokens_total, requests_total, pid, port} + reaper/swap visibility
   POST /admin/preload?model=<id>                                   force-load (may block for the cold load)
   POST /admin/unload?model=<id>                                    stop the backend service
   GET  /healthz                                                    liveness
@@ -21,7 +21,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from . import __version__
 from .config import BackendCfg, RouterCfg
-from .manager import BackendManager, LoadError
+from .manager import BackendManager, LoadError, extract_token_stats
 
 
 def resolve_model(cfg: RouterCfg, name: str | None) -> BackendCfg | None:
@@ -241,8 +241,21 @@ def create_app(
                     media_type=r.headers.get("content-type", "text/event-stream"),
                     headers={"cache-control": "no-cache", "x-accel-buffering": "no"},
                 )
+            t0 = time.time()
             r = await client.post(url, content=out_body, headers=headers)
             slot.inflight -= 1
+            # passive tok/s (v0.4.1): non-streaming responses carry in-band
+            # timings/usage; measuring them touches no backend socket beyond
+            # this passthrough (router-first rule). Best-effort: stats never
+            # break the response they ride on. Streaming is NOT measured (no
+            # usage accounting without stream_options.include_usage).
+            try:
+                if r.status_code == 200 and "json" in (r.headers.get("content-type") or ""):
+                    tps, ctok = extract_token_stats(r.json(), time.time() - t0)
+                    if tps is not None:
+                        mgr.record_tokens(b.id, tps, ctok)
+            except Exception:
+                pass
             return Response(
                 content=r.content,
                 status_code=r.status_code,

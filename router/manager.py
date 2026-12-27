@@ -49,6 +49,12 @@ class Slot:
         "router_started",
         "loaded_ts",
         "external_sessions",
+        # passive token-rate stats (v0.4.1): measured on non-streaming
+        # passthrough responses; reset with the backend lifecycle.
+        "tokens_sec",
+        "last_tokens_ts",
+        "tokens_total",
+        "requests_total",
     )
 
     def __init__(self) -> None:
@@ -63,6 +69,40 @@ class Slot:
         self.loaded_ts: float | None = None
         # fix 2/5: established TCP sessions on the internal port, last seen.
         self.external_sessions = 0
+        # v0.4.1: passive token-rate stats (see extract_token_stats).
+        self.tokens_sec: float | None = None
+        self.last_tokens_ts: float | None = None
+        self.tokens_total = 0
+        self.requests_total = 0
+
+
+def extract_token_stats(payload: object, elapsed_s: float) -> tuple[float | None, int | None]:
+    """Best-effort token-rate extraction from an OpenAI-shaped response body.
+
+    llama.cpp's own ``timings.predicted_per_second`` wins (it excludes the
+    server-side queue wait); otherwise fall back to wall-clock
+    ``usage.completion_tokens / elapsed_s``. Never raises: stats ride along
+    with the passthrough and must not break it. Returns (tokens_sec,
+    completion_tokens); either may be None.
+    """
+    try:
+        if not isinstance(payload, dict):
+            return None, None
+        timings = payload.get("timings")
+        pps = timings.get("predicted_per_second") if isinstance(timings, dict) else None
+        usage = payload.get("usage")
+        ctok: int | None = None
+        if isinstance(usage, dict):
+            raw = usage.get("completion_tokens")
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+                ctok = int(raw)
+        if isinstance(pps, (int, float)) and not isinstance(pps, bool) and pps > 0:
+            return float(pps), ctok
+        if ctok is not None and elapsed_s > 0:
+            return ctok / elapsed_s, ctok
+    except Exception:
+        pass
+    return None, None
 
 
 async def default_runner(argv: list[str]) -> tuple[int, str]:
@@ -139,6 +179,7 @@ class BackendManager:
         if st == "stopped":
             slot.router_started = False
             slot.loaded_ts = None
+            self._reset_token_stats(slot)  # v0.4.1: rate belongs to the residency
         elif st == "loaded" and slot.loaded_ts is None:
             slot.loaded_ts = time.time()
         if st == "loaded":
@@ -161,6 +202,29 @@ class BackendManager:
         s = self.slots.get(model_id)
         if s is not None:
             s.last_request_ts = time.time()
+
+    def record_tokens(self, model_id: str, tokens_sec: float, completion_tokens: int | None) -> None:
+        """Record a measured passthrough rate (app.py non-stream path, v0.4.1).
+
+        Passive tok/s: only non-streaming responses carry in-band timings/
+        usage, and measuring them touches no backend socket beyond the
+        passthrough itself (router-first rule). Counters reset with the
+        backend lifecycle (unload / observed stop).
+        """
+        s = self.slots.get(model_id)
+        if s is None:
+            return
+        s.tokens_sec = round(float(tokens_sec), 1)
+        s.last_tokens_ts = time.time()
+        s.requests_total += 1
+        if completion_tokens:
+            s.tokens_total += int(completion_tokens)
+
+    def _reset_token_stats(self, slot: Slot) -> None:
+        slot.tokens_sec = None
+        slot.last_tokens_ts = None
+        slot.tokens_total = 0
+        slot.requests_total = 0
 
     # ---- router-first cold-load swap -----------------------------------------
 
@@ -349,6 +413,7 @@ class BackendManager:
         slot.start_task = None
         slot.router_started = False  # fix 1: ownership ends with the stop
         slot.loaded_ts = None
+        self._reset_token_stats(slot)  # v0.4.1: rate belongs to the residency
         return await self.state(b)
 
     # ---- external traffic + cancellation-safe close -------------------------
@@ -424,6 +489,10 @@ class BackendManager:
                 "vram_mb": vmap.get(pid) if pid else None,
                 "last_request_ts": self.slots[b.id].last_request_ts,
                 "external_sessions": self.slots[b.id].external_sessions,
+                "tokens_sec": self.slots[b.id].tokens_sec,
+                "last_tokens_ts": self.slots[b.id].last_tokens_ts,
+                "tokens_total": self.slots[b.id].tokens_total,
+                "requests_total": self.slots[b.id].requests_total,
                 "pid": pid,
                 "port": b.external_port,
                 "internal_port": b.internal_port,
