@@ -29,8 +29,111 @@ from typing import Awaitable, Callable
 from .config import BackendCfg, RouterCfg
 
 Runner = Callable[[list[str]], Awaitable[tuple[int, str]]]
+# v0.4.2: (host, port) -> Prometheus /metrics body text, or None on any
+# failure. Injected for tests; the default opens a short-lived raw socket.
+FetchMetrics = Callable[[str, int], Awaitable[str | None]]
 
 STATES = ("stopped", "loading", "loaded", "idle")
+
+# The cumulative predicted-token counter llama.cpp exposes on /metrics when
+# started with --metrics (LLAMA_ARG_ENDPOINT_METRICS=1). Deltas between
+# scrapes are the true recent decode rate for ALL traffic paths — passthrough,
+# streaming, and direct-bypass clients that never touch the router.
+METRICS_COUNTER = "llamacpp:tokens_predicted_total"
+
+
+def parse_predicted_tokens_total(text: str | None) -> float | None:
+    """Sum of the predicted-token counter values in a /metrics body.
+
+    Tolerant by design: comment lines skipped, optional {labels} accepted,
+    multiple series summed. Returns None when the counter is absent (metrics
+    endpoint disabled -> 501 body, or a non-llama.cpp server).
+    """
+    if not text:
+        return None
+    total = 0.0
+    found = False
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        name, sep, rest = line.partition(" ")
+        if not sep:
+            continue
+        if name.split("{", 1)[0] != METRICS_COUNTER:
+            continue
+        try:
+            total += float(rest.split()[0])
+            found = True
+        except (ValueError, IndexError):
+            pass
+    return total if found else None
+
+
+async def default_fetch_metrics(host: str, port: int, timeout_s: float = 3.0) -> str | None:
+    """GET /metrics over a SHORT-LIVED raw connection. Never raises.
+
+    Deliberately not httpx-pooled: a keep-alive connection would sit in
+    ESTABLISHED on the backend internal port, and count_internal_sessions()
+    (the reaper's activity signal) counts every established session there —
+    a pooled scraper would pin idle models forever (the Dec-19 socket-probe
+    bug class). One connect -> request -> read -> close per tick, so the
+    window where a reaper tick can observe the connection is milliseconds.
+    Handles content-length and chunked bodies; non-200 (e.g. 501 when
+    --metrics is off) yields None.
+    """
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port), timeout=timeout_s
+        )
+    except Exception:
+        return None
+    try:
+        req = (
+            f"GET /metrics HTTP/1.1\r\nHost: {host}:{port}\r\n"
+            "User-Agent: llama-router metrics-scraper\r\nAccept: */*\r\n"
+            "Connection: close\r\n\r\n"
+        )
+        writer.write(req.encode())
+        await writer.drain()
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=timeout_s)
+        lines = head.decode(errors="replace").split("\r\n")
+        status_parts = lines[0].split()
+        if len(status_parts) < 2 or status_parts[1] != "200":
+            return None
+        meta: dict[str, str] = {}
+        for ln in lines[1:]:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                meta[k.strip().lower()] = v.strip().lower()
+        if "chunked" in meta.get("transfer-encoding", ""):
+            out = bytearray()
+            while True:
+                size_line = await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout=timeout_s)
+                try:
+                    size = int(size_line.strip().split(b";")[0], 16)
+                except ValueError:
+                    break
+                if size == 0:
+                    break
+                out += await asyncio.wait_for(reader.readexactly(size), timeout=timeout_s)
+                await asyncio.wait_for(reader.readexactly(2), timeout=timeout_s)  # CRLF
+            return bytes(out).decode(errors="replace")
+        cl = meta.get("content-length")
+        if cl:
+            try:
+                body = await asyncio.wait_for(reader.readexactly(int(cl)), timeout=timeout_s)
+            except (ValueError, asyncio.IncompleteReadError):
+                return None
+            return body.decode(errors="replace")
+        body = await asyncio.wait_for(reader.read(8 << 20), timeout=timeout_s)
+        return body.decode(errors="replace")
+    except Exception:
+        return None
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
 
 
 class LoadError(RuntimeError):
