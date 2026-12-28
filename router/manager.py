@@ -158,6 +158,13 @@ class Slot:
         "last_tokens_ts",
         "tokens_total",
         "requests_total",
+        # /metrics scraper baseline (v0.4.2): last observed counter value and
+        # its wall-clock time. The published rate is the counter delta over
+        # the gap between scrapes. Reset with the residency (a backend
+        # restart zeroes the counter, so a stale baseline would mint a bogus
+        # negative or huge rate).
+        "metrics_total",
+        "metrics_ts",
     )
 
     def __init__(self) -> None:
@@ -177,6 +184,9 @@ class Slot:
         self.last_tokens_ts: float | None = None
         self.tokens_total = 0
         self.requests_total = 0
+        # v0.4.2: /metrics counter baseline (see scrape_once).
+        self.metrics_total: float | None = None
+        self.metrics_ts: float | None = None
 
 
 def extract_token_stats(payload: object, elapsed_s: float) -> tuple[float | None, int | None]:
@@ -222,10 +232,15 @@ class BackendManager:
         cfg: RouterCfg,
         runner: Runner | None = None,
         poll_s: float = 1.5,
+        fetch_metrics: FetchMetrics | None = None,
     ):
         self.cfg = cfg
         self._run: Runner = runner or default_runner
         self._poll_s = poll_s
+        # v0.4.2: /metrics fetcher is injectable for tests; default opens a
+        # short-lived raw socket per scrape (never pooled — see the reaper
+        # session-count rationale on default_fetch_metrics).
+        self._fetch_metrics: FetchMetrics = fetch_metrics or default_fetch_metrics
         self.started_ts = time.time()
         self.slots: dict[str, Slot] = {b.id: Slot() for b in cfg.backends}
         self._switch_lock = asyncio.Lock()
@@ -233,9 +248,14 @@ class BackendManager:
         self._state_cache: dict[str, tuple[float, dict]] = {}
         self._smi_cache: tuple[float, dict[int, int]] = (0.0, {})
         self._reaper: asyncio.Task | None = None
+        self._scraper: asyncio.Task | None = None
         # fix 5 (bugfix handoff): reaper visibility, surfaced via GET /status.
         self.reaper_last_tick: float | None = None
         self.reaper_last_action: dict | None = None
+        # v0.4.2: scraper visibility, surfaced via GET /status (same spirit
+        # as fix 5 — a silently dead scraper must not look like idle models).
+        self.metrics_last_tick: float | None = None
+        self.metrics_last_error: str | None = None
         # router-first swap policy: last cold-load eviction, via GET /status.
         self.last_swap: dict | None = None
         # unit dependency cache: service -> (monotonic ts, Conflicts= units,
@@ -328,6 +348,81 @@ class BackendManager:
         slot.last_tokens_ts = None
         slot.tokens_total = 0
         slot.requests_total = 0
+        # v0.4.2: the counter baseline belongs to the residency too — a
+        # backend restart zeroes llamacpp:tokens_predicted_total, and a
+        # stale baseline would mint a bogus negative/huge rate on first
+        # scrape of the new residency.
+        slot.metrics_total = None
+        slot.metrics_ts = None
+
+    # ---- /metrics token-rate scraper (v0.4.2) ---------------------------------
+
+    async def start_metrics_scraper(self) -> None:
+        if not self.cfg.metrics_scrape:
+            return
+        if self._scraper is None or self._scraper.done():
+            self._scraper = asyncio.create_task(self._scrape_loop())
+
+    async def _scrape_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.sleep(self.cfg.metrics_scrape_interval_s)
+                await self.scrape_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass  # the scraper must never die silently
+
+    async def scrape_once(self) -> list[str]:
+        """Scrape every LOADED backend's /metrics once; publish counter-delta
+        rates into the existing tokens_sec fields.
+
+        Router-first rule intact: only backends whose systemd state is
+        loaded/idle are scraped — a stopped backend's HTTP port is never
+        touched (socket activation would wake it). The fetch itself is a
+        short-lived raw socket (default_fetch_metrics), so no ESTABLISHED
+        connection lingers on the internal port for the reaper's
+        count_internal_sessions() activity signal to see.
+
+        Returns the ids that had their rate published this tick.
+        """
+        published: list[str] = []
+        self.metrics_last_tick = time.time()
+        self.metrics_last_error = None
+        for b in self.cfg.backends:
+            slot = self.slots[b.id]
+            st = await self.state(b)
+            if st not in ("loaded", "idle"):
+                continue
+            try:
+                text = await self._fetch_metrics(b.internal_host, b.internal_port)
+            except Exception as e:  # fetcher is contractually never-raises; belt anyway
+                self.metrics_last_error = f"{b.id}: {e!r}"
+                continue
+            total = parse_predicted_tokens_total(text)
+            if total is None:
+                # metrics disabled (501) or counter absent: drop the baseline
+                # so a later re-enable re-primes cleanly; keep any last rate.
+                slot.metrics_total = None
+                slot.metrics_ts = None
+                continue
+            now = time.time()
+            prev_total, prev_ts = slot.metrics_total, slot.metrics_ts
+            slot.metrics_total, slot.metrics_ts = total, now
+            if prev_total is None or prev_ts is None:
+                continue  # priming scrape: no delta yet
+            dt = now - prev_ts
+            delta = total - prev_total
+            if dt <= 0 or delta < 0:
+                continue  # counter reset (backend restarted mid-residency)
+            slot.tokens_sec = round(delta / dt, 1)
+            slot.last_tokens_ts = now
+            # NOTE: tokens_total is deliberately NOT accumulated here — the
+            # passthrough recorder already counts the same tokens for router
+            # traffic, and double-counting would misreport. The scraper's
+            # job is the live RATE (which captures direct-bypass traffic).
+            published.append(b.id)
+        return published
 
     # ---- router-first cold-load swap -----------------------------------------
 
@@ -676,5 +771,7 @@ class BackendManager:
     async def shutdown(self) -> None:
         if self._reaper is not None and not self._reaper.done():
             self._reaper.cancel()
+        if self._scraper is not None and not self._scraper.done():
+            self._scraper.cancel()
         for t in list(self._tasks):
             t.cancel()

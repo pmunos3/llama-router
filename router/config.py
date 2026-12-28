@@ -36,6 +36,12 @@ class RouterCfg:
     cold_swap: bool = True
     evict_drain_s: float = 30.0
     evict_stop_s: float = 30.0
+    # /metrics token-rate scraper (v0.4.2): periodically scrape each LOADED
+    # backend's Prometheus endpoint over a short-lived socket and republish
+    # the counter-delta rate as tokens_sec in /status. Captures direct-bypass
+    # and streaming traffic that passthrough timing cannot see.
+    metrics_scrape: bool = True
+    metrics_scrape_interval_s: float = 5.0
     default_model: str = ""
     backends: tuple[BackendCfg, ...] = ()
 
@@ -88,6 +94,8 @@ def load_config(path: str | Path) -> RouterCfg:
         cold_swap=bool(r.get("cold_swap", True)),
         evict_drain_s=float(r.get("evict_drain_s", 30.0)),
         evict_stop_s=float(r.get("evict_stop_s", 30.0)),
+        metrics_scrape=bool(r.get("metrics_scrape", True)),
+        metrics_scrape_interval_s=float(r.get("metrics_scrape_interval_s", 5.0)),
         default_model=str(r.get("default_model", "")),
         backends=tuple(backends),
     )

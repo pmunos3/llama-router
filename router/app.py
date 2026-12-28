@@ -65,6 +65,7 @@ def create_app(
             transport=transport,
         )
         await mgr.start_reaper()
+        await mgr.start_metrics_scraper()
         try:
             yield
         finally:
@@ -118,6 +119,10 @@ def create_app(
                 # fix 5 (bugfix handoff): this failure mode must not be silent.
                 "reaper_last_tick": mgr.reaper_last_tick,
                 "reaper_last_action": mgr.reaper_last_action,
+                # v0.4.2: /metrics scraper visibility — a dead scraper must
+                # not masquerade as idle models.
+                "metrics_last_tick": mgr.metrics_last_tick,
+                "metrics_last_error": mgr.metrics_last_error,
                 # router-first swap policy: last cold-load eviction, if any.
                 "last_swap": mgr.last_swap,
             },
